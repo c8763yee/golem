@@ -43,7 +43,8 @@ type cfg struct {
 	TargetCgid   uint64 `json:"target_cgid"`
 }
 
-// 說明：memCounters/psiCounters 用於保存前次讀取值，方便計算差分
+// 說明：memCounters/psiCounters/ioBytesCounters
+// 用於保存前次讀取值，方便計算差分
 type memCounters struct {
 	Major uint64
 	Minor uint64
@@ -53,6 +54,18 @@ type psiCounters struct {
 	Some uint64
 	Full uint64
 }
+
+// 對應 BPF io_stats_key 結構
+type ioStatsKey struct {
+	Cgid uint64
+	Dev  uint32
+	Type uint32 // 0=read, 1=write
+}
+
+const (
+	ioTypeRead  = 0
+	ioTypeWrite = 1
+)
 
 // Prom metrics
 var (
@@ -111,6 +124,10 @@ var (
 		prometheus.CounterOpts{Name: "psi_memory_stall_seconds_total", Help: "Per-cgroup memory pressure stall time (seconds)."},
 		[]string{"level", "cgroup_id"},
 	)
+	ioThroughput = prometheus.NewCounterVec(
+		prometheus.CounterOpts{Name: "block_io_throughput_bytes_total", Help: "Per-cgroup per-device block I/O throughput."},
+		[]string{"device", "cgroup_id", "type"},
+	)
 )
 
 const (
@@ -160,6 +177,44 @@ func labelMemPages(t uint32) string {
 	}
 	return "unknown"
 }
+
+// func major(dev uint32) uint32 { return (dev >> 8) & 0xfff }
+// func minor(dev uint32) uint32 { return dev & 0xff }
+
+// func parseDev(s string) (uint32, error) {
+// 	parts := strings.Split(s, ":")
+// 	if len(parts) != 2 {
+// 		return 0, fmt.Errorf("invalid device format: %s", s)
+// 	}
+// 	maj, err := strconv.ParseUint(parts[0], 10, 32)
+// 	if err != nil {
+// 		return 0, fmt.Errorf("invalid major number: %s", parts[0])
+// 	}
+// 	min, err := strconv.ParseUint(parts[1], 10, 32)
+// 	if err != nil {
+// 		return 0, fmt.Errorf("invalid minor number: %s", parts[1])
+// 	}
+// 	return uint32((maj << 8) | min), nil
+// }
+
+// func devToName(dev uint32) string {
+// 	// get device name from /proc/partitions
+// 	f, err := os.Open("/proc/partitions")
+// 	if err != nil {
+// 		return fmt.Sprintf("dev-%d-%d", major(dev), minor(dev))
+// 	}
+// 	defer f.Close()
+// 	scanner := bufio.NewScanner(f)
+// 	for scanner.Scan() {
+// 		var maj, min, tmp uint32
+// 		var name string
+// 		_, err := fmt.Sscanf(scanner.Text(), " %d %d %d %s", &maj, &min, &tmp, &name)
+// 		if err == nil && maj == major(dev) && min == minor(dev) {
+// 			return name
+// 		}
+// 	}
+// 	return fmt.Sprintf("dev-%d-%d", major(dev), minor(dev))
+// }
 
 func getenv(key, def string) string {
 	if v := os.Getenv(key); v != "" {
@@ -417,6 +472,18 @@ func attachTracepoint(cat, name string, prog *ebpf.Program) link.Link {
 	return lnk
 }
 
+func attachRawTracepoint(name string, prog *ebpf.Program) link.Link {
+	if prog == nil {
+		return nil
+	}
+	lnk, err := link.AttachRawTracepoint(link.RawTracepointOptions{Name: name, Program: prog})
+	if err != nil {
+		log.Printf("attach raw_tp/%s failed: %v", name, err)
+		return nil
+	}
+	return lnk
+}
+
 func writeCfgAll(c cfg, mods ...interface{}) {
 	key := uint32(0)
 	for _, m := range mods {
@@ -446,7 +513,7 @@ func writeCfgAll(c cfg, mods ...interface{}) {
 }
 
 func main() {
-	prometheus.MustRegister(pageFaults, schedEvents, sysCalls, sysLatency, cpuSched, memEvents, memPages, pageAllocBytes, pageFreeBytes, kswapdWakeups, memoryFaults, psiCPU, psiIO, psiMemory)
+	prometheus.MustRegister(pageFaults, schedEvents, sysCalls, sysLatency, cpuSched, memEvents, memPages, pageAllocBytes, pageFreeBytes, kswapdWakeups, memoryFaults, psiCPU, psiIO, psiMemory, ioThroughput)
 
 	cgroupRoot := getenv("CGROUP_ROOT", cgroupRootDefault)
 	targetPath := getenv("PF_TARGET_CGROUP", gockerPathDefault)
@@ -477,6 +544,7 @@ func main() {
 	psiLastCPU := make(map[uint64]psiCounters)
 	psiLastIO := make(map[uint64]psiCounters)
 	psiLastMem := make(map[uint64]psiCounters)
+	ioLast := make(map[string]uint64)
 
 	// 說明：pruneState() 在白名單更新後移除不存在的 cgroup 狀態，避免資料殘留
 	pruneState := func(set map[uint64]string) {
@@ -556,7 +624,6 @@ func main() {
 	} else {
 		defer closer()
 	}
-
 	writeCfgAll(cfg0, &pf, &sched, &sys, &cpu, &mem)
 
 	links := []link.Link{
@@ -883,6 +950,75 @@ func main() {
 		}
 	}
 
+	// 讀取 cgroup io.stat 文件
+	// 格式: "8:0 rbytes=1234 wbytes=5678 rios=10 wios=20 dbytes=0 dios=0"
+	readIOStat := func(dir string) (map[string][2]uint64, error) {
+		f, err := os.Open(filepath.Join(dir, "io.stat"))
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+
+		result := make(map[string][2]uint64)
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			fields := strings.Fields(sc.Text())
+			if len(fields) < 2 {
+				continue
+			}
+			dev := fields[0]
+			var rbytes, wbytes uint64
+			for _, token := range fields[1:] {
+				if strings.HasPrefix(token, "rbytes=") {
+					rbytes, _ = strconv.ParseUint(strings.TrimPrefix(token, "rbytes="), 10, 64)
+				} else if strings.HasPrefix(token, "wbytes=") {
+					wbytes, _ = strconv.ParseUint(strings.TrimPrefix(token, "wbytes="), 10, 64)
+				}
+			}
+			result[dev] = [2]uint64{rbytes, wbytes}
+		}
+		return result, sc.Err()
+	}
+
+	updateIO := func() {
+		paths := snapshotAllowed()
+		if len(paths) == 0 {
+			return
+		}
+		for cgid, dir := range paths {
+			if cgid == cfg0.TargetCgid {
+				continue
+			}
+			devStats, err := readIOStat(dir)
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					log.Printf("read io.stat for %s: %v", dir, err)
+				}
+				continue
+			}
+			cgidLabel := strconv.FormatUint(cgid, 10)
+			for dev, bytes := range devStats {
+				// read
+				keyRead := fmt.Sprintf("%d:%s:read", cgid, dev)
+				if prev, ok := ioLast[keyRead]; ok && bytes[0] >= prev {
+					if d := bytes[0] - prev; d > 0 {
+						ioThroughput.WithLabelValues(dev, cgidLabel, "read").Add(float64(d))
+					}
+				}
+				ioLast[keyRead] = bytes[0]
+
+				// write
+				keyWrite := fmt.Sprintf("%d:%s:write", cgid, dev)
+				if prev, ok := ioLast[keyWrite]; ok && bytes[1] >= prev {
+					if d := bytes[1] - prev; d > 0 {
+						ioThroughput.WithLabelValues(dev, cgidLabel, "write").Add(float64(d))
+					}
+				}
+				ioLast[keyWrite] = bytes[1]
+			}
+		}
+	}
+
 	ticker := time.NewTicker(1 * time.Second)
 	defer ticker.Stop()
 	log.Printf("Scanning maps each 1s…")
@@ -921,6 +1057,7 @@ func main() {
 		scanArray(mem.MapKswapd, &lastKswapd, func(d uint64) {
 			kswapdWakeups.Add(float64(d))
 		})
+		updateIO()
 		updateMemory()
 		updatePSI()
 	}

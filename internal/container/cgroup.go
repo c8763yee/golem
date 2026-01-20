@@ -14,20 +14,20 @@ import (
 )
 
 func cgroupPath(info *types.ContainerInfo) (string, string, error) {
-    parent := filepath.Join(config.CgroupRoot, config.CgroupName)
-    // 1) Preferred: container ID directory
-    idPath := filepath.Join(parent, info.ID)
-    if st, err := os.Stat(idPath); err == nil && st.IsDir() {
-        return idPath, "id", nil
-    }
-    // 2) Legacy fallback: PID directory (deprecated)
-    if info.PID > 0 {
-        legacy := filepath.Join(parent, fmt.Sprintf("%d", info.PID))
-        if st, err := os.Stat(legacy); err == nil && st.IsDir() {
-            return legacy, "pid", nil
-        }
-    }
-    return "", "", fmt.Errorf("cgroup path not found for container %s", info.ID)
+	parent := filepath.Join(config.CgroupRoot, config.CgroupName)
+	// 1) Preferred: container ID directory
+	idPath := filepath.Join(parent, info.ID)
+	if st, err := os.Stat(idPath); err == nil && st.IsDir() {
+		return idPath, "id", nil
+	}
+	// 2) Legacy fallback: PID directory (deprecated)
+	if info.PID > 0 {
+		legacy := filepath.Join(parent, fmt.Sprintf("%d", info.PID))
+		if st, err := os.Stat(legacy); err == nil && st.IsDir() {
+			return legacy, "pid", nil
+		}
+	}
+	return "", "", fmt.Errorf("cgroup path not found for container %s", info.ID)
 }
 
 // SetupCgroup 由父行程呼叫，為指定的 PID 建立一個獨立的 cgroup 並設定資源限制
@@ -41,7 +41,7 @@ func (m *Manager) SetupCgroup(limits types.ContainerLimits, pid int, containerID
 	}
 
 	// 2. 啟用必要的 cgroup 控制器
-	controllers := "+cpu +memory +pids"
+	controllers := "+cpu +memory +pids +io"
 	controlFilePath := filepath.Join(parentCgroupPath, "cgroup.subtree_control")
 	log.Infof("正在啟用 cgroup 控制器: %s", controllers)
 	if err := os.WriteFile(controlFilePath, []byte(controllers), 0644); err != nil {
@@ -129,9 +129,9 @@ func (m *Manager) AdjustResourceLimits(identifier string, limits types.Container
 	}
 	// we don't need to check if the path exists, cgroupPath already did that
 	log.Info("正在調整容器的資源限制...")
-    if err := m.setResourceLimits(containerCgroupPath, limits); err != nil {
-        return fmt.Errorf("調整資源限制失敗: %w", err)
-    }
+	if err := m.setResourceLimits(containerCgroupPath, limits); err != nil {
+		return fmt.Errorf("調整資源限制失敗: %w", err)
+	}
 
 	log.Info("成功調整容器的資源限制")
 	// 更新 config.json 中的限制資訊
